@@ -38,7 +38,10 @@ async def chat(ctx: ExecutorContext, messages: list[dict], model: str | None = N
     调用成功后按实际 usage 记账（token_usage 表：日/小时/调用方三维）。
     """
     cfg = (ctx.config.get("ai") or {})
-    key = cfg.get("api_key")
+    from userloop.integrations.openflow_sdk import resolve_ai_proxy_config
+
+    proxy = resolve_ai_proxy_config("userloop-engine")
+    key = cfg.get("api_key") or (proxy["token"] if proxy else "")
     if not key:
         return {"ok": False, "error": "ai.api_key not configured", "dry_run": True}
     store = getattr(ctx, "store", None)
@@ -59,10 +62,15 @@ async def chat(ctx: ExecutorContext, messages: list[dict], model: str | None = N
     if json_mode:
         # 仅结构化调用启用（DeepSeek 要求提示中含 "json"，否则 400）
         body["response_format"] = {"type": "json_object"}
+    use_proxy = bool(proxy) and (not cfg.get("api_key") or bool(cfg.get("use_openflow_proxy")))
+    req_headers = dict(proxy["headers"]) if (use_proxy and proxy) else {"Authorization": f"Bearer {key}"}
     try:
-        async with _client(cfg, transport) as client:
-            resp = await client.post("/chat/completions",
-                                     headers={"Authorization": f"Bearer {key}"}, json=body)
+        if use_proxy and proxy:
+            async with httpx.AsyncClient(timeout=30, transport=transport) as client:
+                resp = await client.post(proxy["url"], headers=req_headers, json=body)
+        else:
+            async with _client(cfg, transport) as client:
+                resp = await client.post("/chat/completions", headers=req_headers, json=body)
         if resp.status_code != 200:
             return {"ok": False, "error": f"HTTP {resp.status_code}", "status_code": resp.status_code}
         data = resp.json()

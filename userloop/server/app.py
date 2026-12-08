@@ -75,14 +75,34 @@ def create_app(data_dir: str | None = None) -> Any:
     def _sid(request: Request) -> str | None:
         return sid_from_cookie(request.headers.get("Cookie", ""))
 
+    def _forward_auth_user(request: Request) -> dict | None:
+        from userloop.integrations.openflow_sdk import verify_forward_auth_from_env
+
+        actor = verify_forward_auth_from_env(request.headers)
+        if actor is None:
+            return None
+        return {
+            "username": actor.email or actor.actor_id,
+            "name": actor.email or actor.actor_id,
+            "role": "admin" if actor.is_admin else (actor.role or "member"),
+            "tenant": actor.tenant,
+            "tenants": [actor.tenant],
+            "auth_source": "openflow_forward_auth",
+        }
+
     def _user(request: Request) -> dict | None:
+        fa = _forward_auth_user(request)
+        if fa is not None:
+            return fa
         return sessions.get(_sid(request)) if authed_mode else {"username": "local", "role": "admin"}
 
     @app.middleware("http")
     async def _tenant_ctx(request: Request, call_next: Any) -> Any:
         """解析当前租户并注入其 Store（越权：只能访问自己可见的租户）。"""
-        user = sessions.get(_sid(request)) if authed_mode else {"username": "local", "role": "admin",
-                                                                "tenants": [DEFAULT_TENANT]}
+        user = _forward_auth_user(request) or (
+            sessions.get(_sid(request)) if authed_mode else {"username": "local", "role": "admin",
+                                                             "tenants": [DEFAULT_TENANT]}
+        )
         allowed = set((user or {}).get("tenants") or [DEFAULT_TENANT])
         wanted = (request.headers.get("X-Tenant")
                   or request.query_params.get("tenant")
@@ -106,17 +126,18 @@ def create_app(data_dir: str | None = None) -> Any:
         if path.startswith(prefix):
             rel = path[len(prefix):]
             pages = ("", "/", "/canvas")
+            fa_user = _forward_auth_user(request)
             if (rel in public_api or rel.startswith("/static/") or rel.startswith("/api/docs")
                     or not rel.startswith("/api/")):
-                # 页面门禁：未登录返回登录页（对齐 MFlow）
-                if authed_mode and rel in pages and not sessions.get(_sid(request)):
+                # 页面门禁：未登录返回登录页（对齐 MFlow；经 OpenFlow ForwardAuth 签名校验直接放行）
+                if authed_mode and rel in pages and not sessions.get(_sid(request)) and fa_user is None:
                     return _page("login.html")
                 response = await call_next(request)
                 if rel in pages or rel.startswith("/api/"):
                     # 动态内容禁缓存：页面按登录态变化，API 按会话/实时数据
                     response.headers.setdefault("Cache-Control", "no-store")
                 return response
-            if (not authed_mode) or sessions.get(_sid(request)) or _token_ok(request, cfg):
+            if (not authed_mode) or fa_user is not None or sessions.get(_sid(request)) or _token_ok(request, cfg):
                 response = await call_next(request)
                 response.headers.setdefault("Cache-Control", "no-store")
                 return response
